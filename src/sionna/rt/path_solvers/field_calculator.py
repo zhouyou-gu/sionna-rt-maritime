@@ -15,6 +15,7 @@ from sionna.rt.utils import rotation_matrix, jones_vec_dot, \
 from sionna.rt.antenna_pattern import antenna_pattern_to_world_implicit
 from sionna.rt.constants import InteractionType
 from .paths_buffer import PathsBuffer
+from . import image_method
 
 
 class FieldCalculator:
@@ -325,6 +326,30 @@ class FieldCalculator:
                                      dr.rcp(dr.sqrt(s*s_prime*(s + s_prime))),
                                      dr.rcp(ray_tube_length))
 
+        # Change against stock Sionna RT 2.0.1: the curved-mirror factor.
+        # The coefficient of a single mirror reflection off the registered
+        # strip mesh is multiplied by the factor of geometric optics for a
+        # curved mirror, with a 90-degree phase turn behind a focus. Stock
+        # Sionna gives every mirror reflection the strength of a flat mirror.
+        mesh = image_method.neighbour_normals
+        curve_real = dr.full(mi.Float, 1., num_paths)
+        curve_imag = dr.zeros(mi.Float, num_paths)
+        if (mesh is not None) and mesh.curved_mirror_factor:
+            on_mesh = paths.valid\
+                & (paths.get_interaction_type(1, True)
+                   == InteractionType.SPECULAR)\
+                & (paths.get_shape(1, True) == mesh.shape)
+            if max_depth > 1:
+                on_mesh &= paths.get_interaction_type(2, True)\
+                    == InteractionType.NONE
+            factor, turned = mesh.curve_factor(
+                paths.get_primitive(1, on_mesh), paths.get_vertex(1, on_mesh),
+                path_src_pos, path_tgt_pos, on_mesh)
+            curve_real = dr.select(on_mesh & ~turned, factor, curve_real)
+            curve_real = dr.select(on_mesh & turned, 0., curve_real)
+            curve_imag = dr.select(on_mesh & turned, factor, curve_imag)
+        curve = mi.Complex2f(curve_real, curve_imag)
+
         # Scaling by wavelength
         wl_scaling = wavelength * dr.rcp(4.*dr.pi)
 
@@ -345,6 +370,7 @@ class FieldCalculator:
             for e_field in e_fields:
                 a_ = jones_vec_dot(tgt_pattern, e_field)
                 a_ *= spreading_factor*wl_scaling
+                a_ *= curve
                 valid_a |= (dr.abs(a_) > 0.)
                 a[-1].append(a_)
 

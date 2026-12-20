@@ -6,12 +6,203 @@
 
 import drjit as dr
 import mitsuba as mi
+import numpy as np
 from typing import Tuple
 
 from sionna.rt.utils import spawn_ray_to, offset_p, first_order_diffraction_point,\
     vector_plane_reflection, point_plane_reflection
 from sionna.rt.constants import InteractionType, MIN_SEGMENT_LENGTH, EPSILON_FLOAT
+from sionna.rt.utils.ray_tracing import spawn_ray_towards
 from .paths_buffer import PathsBuffer, PathsBufferBase
+
+
+# ---------------------------------------------------------------------------
+# Changes against stock Sionna RT 2.0.1, for a single mirror reflection off a
+# registered strip mesh (a surface uniform along y, with facet corners evenly
+# spaced along x). Without a registered mesh Sionna is the stock one.
+#
+# 1. Mirror test with a threshold from the normals of the neighbouring facets
+#    (this file). The normal at each edge of a facet is the mean of the
+#    normals of the two facets that meet there, and the normal changes evenly
+#    across the facet from one edge normal to the other. A facet hit by a ray
+#    is kept if the normal that mirrors the source to the target is reached
+#    between its two edges, and the mirror point is the point of the facet
+#    with that normal. The stock test keeps a facet only if the mirror point
+#    of its own flat plane lies on it.
+#
+# 2. Curved-mirror factor (field_calculator.py, optional). The coefficient of
+#    the reflection is multiplied by the factor of geometric optics for a
+#    curved mirror. Stock Sionna gives every mirror reflection the strength of
+#    a flat mirror.
+#
+# Limits, none of them handled by a fallback:
+# - Only single mirror reflections off the registered mesh are changed.
+# - Stock Sionna records one candidate for all facets of one plane. A flat
+#   part of the registered mesh must therefore be one facet; on several
+#   coplanar facets a mirror point is lost unless it lies on the recorded one.
+# - The curved-mirror factor has no upper limit: it grows without bound where
+#   the mirror point approaches a focus.
+# ---------------------------------------------------------------------------
+
+class NeighbourNormals:
+    r"""
+    Strip mesh whose single mirror reflections use the mirror test with a
+    threshold from the normals of the neighbouring facets
+
+    :param mi_mesh: Mitsuba mesh of the strip surface, built with the
+        triangles of strip :math:`i` at the primitive indices :math:`i` and
+        :math:`i + N`, for :math:`N` strips
+    :param corner_x0: x coordinate of the first facet corner [m]
+    :param corner_dx: Spacing of the facet corners along x [m]
+    :param corner_z: Heights of the facet corners [m]
+    :param curved_mirror_factor: If `True`, the field calculator multiplies
+        the coefficient of every single mirror reflection off this mesh by
+        the curved-mirror factor of :meth:`curve_factor`
+    :param blocking_tolerance: A ray counts as blocked if it meets the scene
+        more than this length before the mirror point [m]. The length covers
+        the rounding of single-precision ray intersections at low angles.
+    """
+
+    def __init__(self, mi_mesh, corner_x0, corner_dx, corner_z,
+                 curved_mirror_factor=False, blocking_tolerance=0.25):
+        z = np.asarray(corner_z, dtype=np.float64)
+        self.shape = dr.reinterpret_array(mi.UInt, mi.ShapePtr(mi_mesh))[0]
+        self.x0 = float(corner_x0)
+        self.dx = float(corner_dx)
+        self.strips = len(z) - 1
+        self.curved_mirror_factor = bool(curved_mirror_factor)
+        self.blocking_tolerance = float(blocking_tolerance)
+        # At every corner, the slope of the mean of the normals of the two
+        # facets that meet there; at the two ends, the slope of the one facet
+        angle = np.arctan(np.diff(z)/self.dx)
+        corner_angle = np.concatenate([angle[:1], 0.5*(angle[:-1] + angle[1:]),
+                                       angle[-1:]])
+        self.z = mi.Float64(z)
+        self.corner_slope = mi.Float64(np.tan(corner_angle))
+        dr.eval(self.z, self.corner_slope)
+
+    def mirror_point(self, primitive, source, target, active):
+        r"""
+        Tests the facet of ``primitive`` for a mirror point from ``source`` to
+        ``target``
+
+        :return: Flag set if the facet holds a mirror point, unit normal of
+            the mirror plane, and mirror point
+        """
+        strip = primitive % mi.UInt(self.strips)
+        z_l = dr.gather(mi.Float64, self.z, strip, active)
+        z_r = dr.gather(mi.Float64, self.z, strip + 1, active)
+        m_l = dr.gather(mi.Float64, self.corner_slope, strip, active)
+        m_r = dr.gather(mi.Float64, self.corner_slope, strip + 1, active)
+        x_l = self.x0 + mi.Float64(strip)*self.dx
+        sx, sy, sz = mi.Float64(source.x), mi.Float64(source.y), mi.Float64(source.z)
+        tx, ty, tz = mi.Float64(target.x), mi.Float64(target.y), mi.Float64(target.z)
+
+        def difference(u):
+            # Zero where the normal of the surface, with the slope changing
+            # evenly from one edge to the other, mirrors source to target.
+            # The surface is uniform along y, so the test is made in the x-z
+            # plane.
+            x = x_l + u*self.dx
+            z = z_l + u*(z_r - z_l)
+            m = m_l + u*(m_r - m_l)
+            l1 = dr.sqrt(dr.square(sx - x) + dr.square(sz - z))
+            l2 = dr.sqrt(dr.square(tx - x) + dr.square(tz - z))
+            bx = (sx - x)*dr.rcp(l1) + (tx - x)*dr.rcp(l2)
+            bz = (sz - z)*dr.rcp(l1) + (tz - z)*dr.rcp(l2)
+            return bx + m*bz, x, z, m, l1, l2
+
+        # The facet holds a mirror point if the difference changes sign
+        # between its two edges. The point is located by halving the
+        # interval 60 times, i.e., to the precision of double numbers for a
+        # facet of any length. (For a facet without a sign change the result
+        # below is not used.)
+        fa = difference(0.)[0]
+        fb = difference(1.)[0]
+        found = (fa > 0.) ^ (fb > 0.)
+        a = fa*0.
+        b = a + 1.
+        for _ in range(60):
+            u = 0.5*(a + b)
+            left = (difference(u)[0] > 0.) == (fa > 0.)
+            a = dr.select(left, u, a)
+            b = dr.select(left, b, u)
+        u = 0.5*(a + b)
+
+        _, x, z, m, l1, l2 = difference(u)
+        y = sy + (ty - sy)*l1*dr.rcp(l1 + l2)
+        point = mi.Point3f(mi.Float(x), mi.Float(y), mi.Float(z))
+        # Mirror plane: through the mirror point, with the normal that
+        # bisects the directions to source and target
+        normal = dr.normalize(dr.normalize(source - point)
+                              + dr.normalize(target - point))
+        # Source and target must lie on the upper side of the surface
+        upper = dr.normalize(mi.Vector3f(mi.Float(-m), 0., 1.))
+        found &= dr.dot(normal, upper) > 0.
+        return found, normal, point
+
+    def curve_factor(self, primitive, point, source, target, active):
+        r"""
+        Curved-mirror factor of geometric optics for a mirror reflection at
+        ``point`` on the facet of ``primitive``
+
+        A mirror point on a curved surface spreads or focuses the reflected
+        wave, against a flat mirror. With the path length :math:`\ell` along
+        the surface, in the vertical plane across the strips, the factor on
+        the field is :math:`\sqrt{\ell''_\text{flat} / |\ell''|}`, where
+        :math:`\ell''_\text{flat} = \sin^2\psi (1/\ell_1 + 1/\ell_2)`
+        is the second derivative for the flat tangent plane and
+        :math:`\ell'' = \ell''_\text{flat} - 2 \kappa \sin\psi` the one
+        for the surface, with :math:`\psi` the grazing angle,
+        :math:`\ell_1, \ell_2` the lengths of the two legs in that plane,
+        and :math:`\kappa` the curvature (positive in a hollow). The
+        curvature is the change of the slope across the facet, from the same
+        edge normals as the mirror test. Where :math:`\ell'' < 0` (the path
+        length is largest at the mirror point) the wave has passed a focus
+        and its phase turns by 90 degrees. The factor has no upper limit: it
+        grows without bound where :math:`\ell''` approaches zero.
+
+        :return: Factor on the magnitude of the field, and flag set where the
+            phase turns by 90 degrees
+        """
+        strip = primitive % mi.UInt(self.strips)
+        m_l = dr.gather(mi.Float64, self.corner_slope, strip, active)
+        m_r = dr.gather(mi.Float64, self.corner_slope, strip + 1, active)
+        x_l = self.x0 + mi.Float64(strip)*self.dx
+        px, pz = mi.Float64(point.x), mi.Float64(point.z)
+        m = m_l + (px - x_l)/self.dx*(m_r - m_l)
+        norm = dr.sqrt(1. + m*m)
+        curvature = (m_r - m_l)/self.dx*dr.rcp(norm*norm*norm)
+        sx, sz = mi.Float64(source.x) - px, mi.Float64(source.z) - pz
+        tx, tz = mi.Float64(target.x) - px, mi.Float64(target.z) - pz
+        l1 = dr.sqrt(sx*sx + sz*sz)
+        l2 = dr.sqrt(tx*tx + tz*tz)
+        sine = 0.5*((sz - m*sx)*dr.rcp(l1) + (tz - m*tx)*dr.rcp(l2))*dr.rcp(norm)
+        flat = sine*sine*(dr.rcp(l1) + dr.rcp(l2))
+        bend = flat - 2.*curvature*sine
+        factor = dr.sqrt(flat*dr.rcp(dr.abs(bend)))
+        return mi.Float(factor), bend < 0.
+
+
+# Registered strip mesh, or None for stock Sionna
+neighbour_normals = None
+
+def set_neighbour_normals(mi_mesh, corner_x0, corner_dx, corner_z,
+                          curved_mirror_factor=False, blocking_tolerance=0.25):
+    r"""
+    Registers the strip mesh whose single mirror reflections use the mirror
+    test with a threshold from the normals of the neighbouring facets. See
+    :class:`NeighbourNormals` for the parameters.
+    """
+    global neighbour_normals
+    neighbour_normals = NeighbourNormals(mi_mesh, corner_x0, corner_dx, corner_z,
+                                         curved_mirror_factor,
+                                         blocking_tolerance)
+
+def clear_neighbour_normals():
+    r"""Restores stock Sionna"""
+    global neighbour_normals
+    neighbour_normals = None
 
 
 class ImageMethod:
@@ -118,9 +309,9 @@ class ImageMethod:
         ## Image method ##
 
         # Computes the images of the sources
-        source_images, o_prime, zeta_prime = \
+        source_images, o_prime, zeta_prime, mirror = \
             self._compute_images(paths, diffraction, sf_source, sf_start_depth,
-                                 valid_candidate)
+                                 valid_candidate, paths_targets)
 
         if diffraction:
             # Computes the images of the edges
@@ -138,7 +329,7 @@ class ImageMethod:
                                           diffraction_lit_region,
                                           paths_targets,
                                           sf_source, sf_start_depth,
-                                          valid_candidate)
+                                          valid_candidate, mirror)
 
         ## ## ## ## ## ##
 
@@ -251,7 +442,8 @@ class ImageMethod:
                         diffraction_enabled: bool,
                         sf_source: mi.Point3f,
                         sf_start_depth: mi.UInt,
-                        valid_candidate: mi.Bool):
+                        valid_candidate: mi.Bool,
+                        paths_targets: mi.Point3f):
         r"""
         Computes the images of the sources
 
@@ -289,6 +481,20 @@ class ImageMethod:
         # Temporary copy to avoid write-after-read in the symbolic loop.
         paths_base = PathsBufferBase.from_paths_buffer(paths)
 
+        # Change against stock: data of the candidates that use the mirror
+        # test with a threshold from the neighbouring facets' normals, i.e.,
+        # single mirror reflections off the registered mesh
+        mesh = neighbour_normals
+        use_mesh = mesh is not None
+        on_mesh_any = dr.full(mi.Bool, False, num_paths)
+        mirror_found = dr.full(mi.Bool, False, num_paths)
+        mirror_point = dr.zeros(mi.Point3f, num_paths)
+        single_bounce = dr.full(mi.Bool, True, num_paths)
+        if use_mesh and max_depth > 1:
+            single_bounce = paths.get_interaction_type(
+                dr.full(mi.UInt, 2, num_paths), valid_candidate)\
+                    == InteractionType.NONE
+
         while dr.hint(active, mode=self.loop_mode):
 
             int_type = paths.get_interaction_type(depth, active)
@@ -316,11 +522,30 @@ class ImageMethod:
                                                return_vertices=False,
                                                active=specular)
 
+            # Change against stock: for a single mirror reflection off the
+            # registered mesh, the mirror plane passes through the mirror
+            # point found on the facet, with the normal that mirrors the
+            # source to the target there
+            plate_point = vertex
+            if use_mesh:
+                on_mesh = specular & (depth == 1) & (sf_start_depth == 1)\
+                    & single_bounce\
+                    & (paths.get_shape(depth, specular) == mesh.shape)
+                found, found_normal, found_point = mesh.mirror_point(
+                    paths.get_primitive(depth, on_mesh), source_images,
+                    paths_targets, on_mesh)
+                normal = dr.select(on_mesh & found, found_normal,
+                                   mi.Vector3f(normal))
+                plate_point = dr.select(on_mesh & found, found_point, vertex)
+                on_mesh_any |= on_mesh
+                mirror_found = dr.select(on_mesh, found, mirror_found)
+                mirror_point = dr.select(on_mesh, found_point, mirror_point)
+
             # Compute the image of the current vertex with respect to the
             # reflecting plate
             source_images = point_plane_reflection(source_images,
                                                    normal,
-                                                   vertex,
+                                                   plate_point,
                                                    specular)
 
             # Use path vertices as a buffer to store the source images
@@ -336,7 +561,9 @@ class ImageMethod:
             depth += 1
             active &= depth <= max_depth
 
-        return source_images, o_prime, zeta_prime
+        mirror = (mesh, on_mesh_any, mirror_found, mirror_point)\
+            if use_mesh else None
+        return source_images, o_prime, zeta_prime, mirror
 
     @dr.syntax
     def _compute_diffraction_point_images(self,
@@ -430,7 +657,8 @@ class ImageMethod:
                    paths_targets: mi.Point3f,
                    sf_source: mi.Point3f,
                    sf_start_depth: mi.UInt,
-                   valid_candidate: mi.Bool) -> mi.Bool:
+                   valid_candidate: mi.Bool,
+                   mirror) -> mi.Bool:
         r"""
         Traces backwards from the targets to the images of the sources
 
@@ -484,6 +712,21 @@ class ImageMethod:
         normal = dr.zeros(mi.Normal3f, paths.buffer_size)
         # Temporary copy to avoid write-after-read in the symbolic loop.
         paths_base = PathsBufferBase.from_paths_buffer(paths)
+
+        # Change against stock: the candidates that use the mirror test with
+        # a threshold from the neighbouring facets' normals.
+        # (No `if` statement here: with `dr.syntax`, a name first assigned
+        # inside an `if` block is not visible after it.)
+        use_mesh = mirror is not None
+        num_paths = paths.buffer_size
+        mesh = mirror[0] if use_mesh else None
+        on_mesh_any = mirror[1] if use_mesh\
+            else dr.full(mi.Bool, False, num_paths)
+        mirror_found = mirror[2] if use_mesh\
+            else dr.full(mi.Bool, False, num_paths)
+        mirror_point = mirror[3] if use_mesh\
+            else dr.zeros(mi.Point3f, num_paths)
+        was_on_mesh = dr.full(mi.Bool, False, num_paths)
 
         while dr.hint(active, mode=self.loop_mode):
 
@@ -540,7 +783,33 @@ class ImageMethod:
             next_vertex = dr.select(should_not_intersect, ray_target,
                                     si_scene.p)
             # Check that the intersection is valid.
-            valid_inter &= si_scene.is_valid() ^ should_not_intersect
+            reached = si_scene.is_valid() ^ should_not_intersect
+
+            # Change against stock: the path vertex is the mirror point found
+            # on the facet. The path is kept if the facet holds a mirror point
+            # and nothing blocks the ray from the target, and the ray from the
+            # source, before the mirror point.
+            on_mesh = dr.full(mi.Bool, False, num_paths)
+            if use_mesh:
+                on_mesh = on_mesh_any & specular_reflection & (depth == 1)\
+                    & active
+                next_vertex = dr.select(on_mesh, mirror_point, next_vertex)
+                clear_target = ~si_scene.is_valid()\
+                    | (si_scene.t >= dr.norm(mirror_point - vertex)
+                       - mesh.blocking_tolerance)
+                reached = dr.select(on_mesh, mirror_found & clear_target,
+                                    reached)
+                from_source = was_on_mesh & first_segment & active
+                ray_source = spawn_ray_towards(sf_source, vertex)
+                si_source = mi_scene.ray_intersect(
+                    ray_source, ray_flags=mi.RayFlags.Minimal, coherent=True,
+                    active=from_source)
+                clear_source = ~si_source.is_valid()\
+                    | (si_source.t >= dr.norm(vertex - sf_source)
+                       - mesh.blocking_tolerance)
+                reached = dr.select(from_source, clear_source, reached)
+
+            valid_inter &= reached
 
             # Flag indicating that the expected triangle was hit
             expected_shape = paths_base.get_shape(depth, valid_inter)
@@ -574,11 +843,14 @@ class ImageMethod:
                 hit_expected_prim
                 | (dr.squared_norm(exp_img_img - new_img_img) < 1e-4)
             )
+            # Change against stock: a reflection off the registered mesh has
+            # been tested above
+            valid_specular |= on_mesh
             # Refractions don't affect path geometry, so they are always valid
             valid_inter &= valid_specular | refraction | should_not_intersect
 
             # Check the segment length is above a pre-defined threshold
-            length = dr.select(should_not_intersect,
+            length = dr.select(should_not_intersect | on_mesh,
                                dr.norm(vertex - next_vertex),
                                si_scene.t)
             valid_inter &= (length > MIN_SEGMENT_LENGTH)
@@ -626,9 +898,14 @@ class ImageMethod:
             # Update the angle of arrival if this is the last segment of the
             # specular suffix
             paths.set_angles_rx(ray.d, valid_inter & was_none)
-            paths.set_shape(depth, si_shape,
+            # (Change against stock: a reflection off the registered mesh
+            # keeps the facet of its candidate.)
+            paths.set_shape(depth,
+                            dr.select(on_mesh, expected_shape, si_shape),
                             valid_inter & ~should_not_intersect)
-            paths.set_primitive(depth, si_scene.prim_index,
+            paths.set_primitive(depth,
+                                dr.select(on_mesh, expected_prim_ind,
+                                          si_scene.prim_index),
                                 valid_inter & ~should_not_intersect)
             # If the intersection is not valid, discard the candidate
             # If there was no intersection (none == True), then we did not
@@ -647,6 +924,7 @@ class ImageMethod:
                 normal = dr.select(valid_inter, si_scene.n, normal)
             was_none = dr.copy(none)
             was_diffraction = dr.copy(diffraction)
+            was_on_mesh = on_mesh & valid_inter
 
         # If the candidate is valid, then update the direction of depature
         specular_chain = (sf_start_depth == 1) & valid_candidate
